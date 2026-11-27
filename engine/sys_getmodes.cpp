@@ -678,7 +678,10 @@ IVTFTexture *CVideoMode_Common::LoadVTF( CUtlBuffer &temp, const char *szFileNam
     IVTFTexture *texture = CreateVTFTexture();
     if ( !texture->Unserialize( temp ) )
     {
-        Error( "Invalid or corrupt background texture %s\n", szFileName );
+        // hsg100: a corrupt background texture is cosmetic damage, not a
+        // reason to kill the launch (TC mods ship odd art).
+        Warning( "Invalid or corrupt background texture %s\n", szFileName );
+        DestroyVTFTexture( texture );
         return NULL;
     }
     texture->ConvertImageFormat( IMAGE_FORMAT_RGBA8888, false );
@@ -694,19 +697,25 @@ void CVideoMode_Common::ComputeStartupGraphicName( char *pBuf, int nBufLen )
     CL_GetBackgroundLevelName( szBackgroundName, sizeof(szBackgroundName), false );
 
     float aspectRatio = (float)GetModeStereoWidth() / GetModeStereoHeight();
-    if ( aspectRatio >= 1.6f )
-    {
-        // use the widescreen version
-        Q_snprintf( pBuf, nBufLen, "materials/console/%s_widescreen.vtf", szBackgroundName );
-    }
-    else
-    {
-        Q_snprintf( pBuf, nBufLen, "materials/console/%s.vtf", szBackgroundName );
-    }
+    const char *szWanted = ( aspectRatio >= 1.6f ) ? "_widescreen" : "";
+    const char *szOther  = ( aspectRatio >= 1.6f ) ? "" : "_widescreen";
+    Q_snprintf( pBuf, nBufLen, "materials/console/%s%s.vtf", szBackgroundName, szWanted );
 
+    // hsg100: TC mods often ship only one aspect variant (or none). Fall
+    // back to the other aspect of the same background, then the stock
+    // background in both aspects. A missing graphic here only means the
+    // material renders as a missing texture; it must never kill the launch.
     if ( !g_pFileSystem->FileExists( pBuf, "GAME" ) )
     {
-        Q_strncpy( pBuf, ( aspectRatio >= 1.6f ) ? "materials/console/background01_widescreen.vtf" : "materials/console/background01.vtf", nBufLen );
+        Q_snprintf( pBuf, nBufLen, "materials/console/%s%s.vtf", szBackgroundName, szOther );
+        if ( !g_pFileSystem->FileExists( pBuf, "GAME" ) )
+        {
+            Q_snprintf( pBuf, nBufLen, "materials/console/background01%s.vtf", szWanted );
+            if ( !g_pFileSystem->FileExists( pBuf, "GAME" ) )
+            {
+                Q_snprintf( pBuf, nBufLen, "materials/console/background01%s.vtf", szOther );
+            }
+        }
     }
 }
 
@@ -790,17 +799,24 @@ void CVideoMode_Common::SetupStartupGraphic()
     char material[_MAX_PATH];
     CUtlBuffer buf;
 
+    // hsg100: TC mods ship wildly different console art -- often only the
+    // 4:3 variant, often none at all. Missing startup art must never kill
+    // the launch (the old fatal Error() here is what made every total
+    // conversion mod die with "Can't find background image '...'").
+    // Candidate chain: the background for this aspect, the same background
+    // in the other aspect, then the stock background01 in both aspects.
     float aspectRatio = (float)GetModeWidth() / GetModeHeight();
-    if ( aspectRatio >= 1.6f )
+    const char *szWanted = ( aspectRatio >= 1.6f ) ? "_widescreen" : "";
+    const char *szOther  = ( aspectRatio >= 1.6f ) ? "" : "_widescreen";
+
+    Q_snprintf( material, sizeof(material), "materials/console/%s%s.vtf", szBackgroundName, szWanted );
+    if ( !g_pFileSystem->FileExists( material, "GAME" ) )
     {
-        // use the widescreen version
-        Q_snprintf( material, sizeof(material), 
-            "materials/console/%s_widescreen.vtf", szBackgroundName );
+        Q_snprintf( material, sizeof(material), "materials/console/%s%s.vtf", szBackgroundName, szOther );
     }
-    else
+    if ( !g_pFileSystem->FileExists( material, "GAME" ) )
     {
-        Q_snprintf( material, sizeof(material), 
-            "materials/console/%s.vtf", szBackgroundName );
+        Q_snprintf( material, sizeof(material), "materials/console/background01%s.vtf", szWanted );
     }
 
     // load in the background vtf
@@ -808,11 +824,16 @@ void CVideoMode_Common::SetupStartupGraphic()
     m_pBackgroundTexture = LoadVTF( buf, material );
     if ( !m_pBackgroundTexture )
     {
-        // fallback to opening just the default background
-        m_pBackgroundTexture = LoadVTF( buf, ( aspectRatio >= 1.6f ) ? "materials/console/background01_widescreen.vtf" : "materials/console/background01.vtf" );
+        // last resort: the stock default in the other aspect
+        Q_snprintf( material, sizeof(material), "materials/console/background01%s.vtf", szOther );
+        m_pBackgroundTexture = LoadVTF( buf, material );
         if ( !m_pBackgroundTexture )
         {
-            Error( "Can't find background image '%s'\n", material );
+            // no usable startup art anywhere: continue without it (the menu
+            // renders over a black background; the launch must survive)
+            Warning( "Can't find background image '%s' -- continuing without startup art\n", material );
+            m_pBackgroundTexture = NULL;
+            m_pLoadingTexture = NULL;
             return;
         }
     }
@@ -825,8 +846,10 @@ void CVideoMode_Common::SetupStartupGraphic()
     m_pLoadingTexture = LoadVTF( buf, loading );
     if ( !m_pLoadingTexture )
     {
-        Error( "Can't find background image '%s'\n", loading );
-        return;
+        // the loading overlay lives in hl2_misc_dir.vpk and is often absent
+        // from a TC's mount set; missing it only skips the corner logo
+        Warning( "Can't find background image '%s' -- continuing without the loading overlay\n", loading );
+        m_pLoadingTexture = NULL;
     }
 }
 
@@ -862,7 +885,10 @@ void CVideoMode_Common::DrawStartupGraphic()
 
     SetupStartupGraphic();
 
-    if ( !m_pBackgroundTexture || !m_pLoadingTexture )
+    // hsg100: a missing loading overlay (hl2_misc_dir.vpk not mounted by a
+    // TC) must not blank the whole startup graphic; only the background is
+    // required, every loading-material use below is guarded
+    if ( !m_pBackgroundTexture )
         return;
 
     CMatRenderContextPtr pRenderContext( g_pMaterialSystem );
@@ -890,21 +916,25 @@ void CVideoMode_Common::DrawStartupGraphic()
     if ( IsSteamDeck() )
         loading = "gamepadui/game_logo.vtf";
 
-    pVMTKeyValues = new KeyValues( "UnlitGeneric" );
-    pVMTKeyValues->SetString( "$basetexture", loading );
-    pVMTKeyValues->SetInt( "$translucent", 1 );
-    pVMTKeyValues->SetInt( "$ignorez", 1 );
-    pVMTKeyValues->SetInt( "$nofog", 1 );
-    pVMTKeyValues->SetInt( "$no_fullbright", 1 );
-    pVMTKeyValues->SetInt( "$nocull", 1 );
-    IMaterial *pLoadingMaterial = g_pMaterialSystem->CreateMaterial( "__loading", pVMTKeyValues );
+    IMaterial *pLoadingMaterial = NULL;
+    if ( m_pLoadingTexture )
+    {
+        pVMTKeyValues = new KeyValues( "UnlitGeneric" );
+        pVMTKeyValues->SetString( "$basetexture", loading );
+        pVMTKeyValues->SetInt( "$translucent", 1 );
+        pVMTKeyValues->SetInt( "$ignorez", 1 );
+        pVMTKeyValues->SetInt( "$nofog", 1 );
+        pVMTKeyValues->SetInt( "$no_fullbright", 1 );
+        pVMTKeyValues->SetInt( "$nocull", 1 );
+        pLoadingMaterial = g_pMaterialSystem->CreateMaterial( "__loading", pVMTKeyValues );
+    }
 
     int w = GetModeStereoWidth();
     int h = GetModeStereoHeight();
     int tw = m_pBackgroundTexture->Width();
     int th = m_pBackgroundTexture->Height();
-    int lw = m_pLoadingTexture->Width();
-    int lh = m_pLoadingTexture->Height();
+    int lw = m_pLoadingTexture ? m_pLoadingTexture->Width() : 0;
+    int lh = m_pLoadingTexture ? m_pLoadingTexture->Height() : 0;
 
 	if (debugstartup)
 	{
@@ -929,11 +959,14 @@ void CVideoMode_Common::DrawStartupGraphic()
 				slide = 0;
 				
 				DrawScreenSpaceRectangle( pMaterial, 0, 0+slide, w, h-50, 0, 0, tw-1, th-1, tw, th, NULL,1,1,depth );
-                if ( !IsSteamDeck() )
-                    DrawScreenSpaceRectangle( pLoadingMaterial, w-lw, h-lh+slide/2, lw, lh, 0, 0, lw-1, lh-1, lw, lh, NULL,1,1,depth-0.1 );
-                else
-                    // TODO: Steam Deck
-                    DrawScreenSpaceRectangle( pLoadingMaterial, w-lw, h-lh+slide/2, lw, lh, 0, 0, lw-1, lh-1, lw, lh, NULL,1,1,depth-0.1 );
+                if ( pLoadingMaterial )
+                {
+                    if ( !IsSteamDeck() )
+                        DrawScreenSpaceRectangle( pLoadingMaterial, w-lw, h-lh+slide/2, lw, lh, 0, 0, lw-1, lh-1, lw, lh, NULL,1,1,depth-0.1 );
+                    else
+                        // TODO: Steam Deck
+                        DrawScreenSpaceRectangle( pLoadingMaterial, w-lw, h-lh+slide/2, lw, lh, 0, 0, lw-1, lh-1, lw, lh, NULL,1,1,depth-0.1 );
+                }
 			}
 
 			if(0)
@@ -978,7 +1011,8 @@ void CVideoMode_Common::DrawStartupGraphic()
 			pRenderContext->ClearColor3ub( 0, 0, 0 );
 			pRenderContext->ClearBuffers( true, true, true );
 			DrawScreenSpaceRectangle( pMaterial, 0, 0, w, h, 0, 0, tw-1, th-1, tw, th, NULL,1,1,depth );
-			DrawScreenSpaceRectangle( pLoadingMaterial, w-lw, h-lh, lw, lh, 0, 0, lw-1, lh-1, lw, lh, NULL,1,1,depth );
+			if ( pLoadingMaterial )
+				DrawScreenSpaceRectangle( pLoadingMaterial, w-lw, h-lh, lw, lh, 0, 0, lw-1, lh-1, lw, lh, NULL,1,1,depth );
 			g_pMaterialSystem->SwapBuffers();
 		}
 	}
@@ -988,7 +1022,8 @@ void CVideoMode_Common::DrawStartupGraphic()
 #endif
 
     pMaterial->Release();
-    pLoadingMaterial->Release();
+    if ( pLoadingMaterial )
+        pLoadingMaterial->Release();
 
     // release graphics
     DestroyVTFTexture( m_pBackgroundTexture );
