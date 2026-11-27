@@ -43,7 +43,8 @@ DLL_EXPORT void Java_com_valvesoftware_ValveActivity2_nativeOnActivityResult()
 
 DLL_EXPORT void Java_com_valvesoftware_ValveActivity2_setArgs(JNIEnv *env, jclass *clazz, jstring str)
 {
-	strncpy( java_args, env->GetStringUTFChars(str, NULL), sizeof java_args );
+	strncpy( java_args, env->GetStringUTFChars(str, NULL), sizeof java_args - 1 );
+	java_args[sizeof java_args - 1] = '\0'; // strncpy does not terminate on an exact fit
 }
 
 void SetLauncherArgs()
@@ -58,13 +59,42 @@ void SetLauncherArgs()
 
 	D("-nouserclip");
 
-	char *pch;
-
-	pch = strtok (java_args," ");
-	while (pch != NULL)
+	// half-sourceG100 fix: strtok() splits on every space with no notion of
+	// quoting, so "-game Some Mod" arrived as "-game Some" + junk and the
+	// engine died with a fatal missing-gameinfo Error (every TC mod whose
+	// folder name contains a space; base games never have one). This
+	// tokenizer honors double-quoted spans, so the Java glue can pass
+	// -game "Some Mod" and the whole name survives as one argument.
+	// Bounds are also enforced now (LauncherArgv is 512 entries).
 	{
-		LauncherArgv[iLastArgs++] = pch;
-		pch = strtok (NULL, " ");
+		char *pch = java_args;
+		while( *pch && iLastArgs < 510 )
+		{
+			while( *pch == ' ' || *pch == '\t' )
+				++pch;
+			if( !*pch )
+				break;
+
+			char *start;
+			if( *pch == '"' )
+			{
+				++pch;
+				start = pch;
+				while( *pch && *pch != '"' )
+					++pch;
+			}
+			else
+			{
+				start = pch;
+				while( *pch && *pch != ' ' && *pch != '\t' )
+					++pch;
+			}
+
+			if( *pch )
+				*pch++ = '\0';
+
+			LauncherArgv[iLastArgs++] = start;
+		}
 	}
 
 	D("-fullscreen");
