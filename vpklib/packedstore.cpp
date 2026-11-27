@@ -1696,6 +1696,58 @@ ePackedStoreAddResultCode CPackedStore::AddFile( char const *pFile, uint16 nMeta
 	return nRslt;
 }
 
+// hsg100 v0.6.3 — bounds-checked directory-tree walking helpers.
+//
+// The FindFirst emulation (BuildFindFirstCache -> GetFileList) used to walk
+// the raw tree with unchecked strlen/sprintf into MAX_PATH stack buffers.
+// A truncated or corrupt archive made strlen run through the heap until it
+// hit a random NUL and FORTIFY killed the process:
+//   FORTIFY: vsprintf: prevented 77844-byte write into 260-byte buffer
+//   SIGABRT  CPackedStore::GetFileList <- BuildFindFirstCache <-
+//            GetFileAndDirLists <- CBaseFileSystem::FindFirstHelper <-
+//            Sys_FindFirst <- CServerPlugin::LoadPlugins
+// The helpers below never read outside [p, pEnd); a corrupt tree now stops
+// the listing instead of the process.
+
+// Returns the pointer just past the NUL-terminated string at p, or NULL
+// when the string is not NUL-terminated inside [p, pEnd).
+static char const *VpkNextTreeString( char const *p, char const *pEnd )
+{
+	while ( p < pEnd && *p )
+		++p;
+	if ( p >= pEnd )
+		return NULL;
+	return p + 1;		// past the NUL
+}
+
+// Advances one directory entry (crc u32 + metasize u16 + part descriptors +
+// PACKFILEINDEX_END terminator u16 + preload bytes). pEntry points at the
+// first byte AFTER the entry's name string. Returns false when the entry
+// is truncated inside [pEntry, pEnd); on success *ppOut is the next entry.
+static bool VpkSkipEntryBounded( char const *pEntry, char const *pEnd, char const **ppOut )
+{
+	if ( pEntry + sizeof( uint32 ) + sizeof( uint16 ) > pEnd )
+		return false;
+
+	uint16 nMetaDataSize;
+	Q_memcpy( &nMetaDataSize, pEntry + sizeof( uint32 ), sizeof( uint16 ) );
+
+	char const *p = pEntry + sizeof( uint32 ) + sizeof( uint16 );
+	while ( p + sizeof( PackFileIndex_t ) <= pEnd
+		 && Q_memcmp( p, &packedfileindex_end, sizeof( packedfileindex_end ) ) != 0 )
+	{
+		p += sizeof( CFilePartDescr );
+	}
+	if ( p + sizeof( PackFileIndex_t ) > pEnd )		// no terminator inside the tree
+		return false;
+	p += sizeof( PackFileIndex_t );
+	if ( p + nMetaDataSize > pEnd )					// preload runs past the tree
+		return false;
+
+	*ppOut = p + nMetaDataSize;
+	return true;
+}
+
 int CPackedStore::GetFileList( CUtlStringList &outFilenames, bool bFormattedOutput, bool bSortedOutput )
 {
 	return GetFileList( NULL, outFilenames, bFormattedOutput, bSortedOutput );
@@ -1729,38 +1781,85 @@ int CPackedStore::GetFileList( const char *pWildCard, CUtlStringList &outFilenam
 	}
 
 	char const *pData = reinterpret_cast< char const *>( DirectoryData() );
-	while( *pData )
+	char const *pTreeEnd = pData + m_nDirectoryDataSize;
+	bool bTreeCorrupt = false;
+
+	while ( pData && pData < pTreeEnd && *pData )
 	{
-		// for each extension
+		// for each extension. The string must be confirmed NUL-terminated
+		// INSIDE the tree before it is formatted with %s — the raw walk
+		// sprintf'd first and checked never (the FORTIFY abort class).
+		char const *pAfterExt = VpkNextTreeString( pData, pTreeEnd );
+		if ( !pAfterExt )
+		{
+			bTreeCorrupt = true;
+			break;
+		}
 		char pszCurExtension[MAX_PATH];
 		if ( pData[0] != ' ' )
-			sprintf( pszCurExtension, ".%s", pData );
+			V_snprintf( pszCurExtension, sizeof( pszCurExtension ), ".%s", pData );
 		else
 			pszCurExtension[0] = 0;
+		pData = pAfterExt;
 		// now, iterate over all directories associated with this extension
-		pData += 1 + strlen( pData );
-		while( *pData )
+		while ( pData && pData < pTreeEnd && *pData )
 		{
+			char const *pAfterDir = VpkNextTreeString( pData, pTreeEnd );
+			if ( !pAfterDir )
+			{
+				bTreeCorrupt = true;
+				break;
+			}
 			char pszCurDir[MAX_PATH];
 			if ( pData[0] != ' ' )
-				sprintf( pszCurDir, "%s/", pData );
+				V_snprintf( pszCurDir, sizeof( pszCurDir ), "%s/", pData );
 			else
 				pszCurDir[0] = 0;
-			pData += 1 + strlen( pData );					// skip dir name
+			pData = pAfterDir;
 			// now, march through all the files
-			while( *pData )									// until we're out of files to look at
+			while ( pData && pData < pTreeEnd && *pData )			// until we're out of files to look at
 			{
+				// the name must be NUL-terminated inside the tree before
+				// anything dereferences or sprintf's it
+				char const *pAfterName = VpkNextTreeString( pData, pTreeEnd );
+				if ( !pAfterName )
+				{
+					bTreeCorrupt = true;
+					break;
+				}
+
 				char pszFNameOut[MAX_PATH*2];
 				if ( bFormattedOutput )
 				{
-					CFileHeaderFixedData const *pHeader = reinterpret_cast< CFileHeaderFixedData const *>( pData + 1 + strlen( pData ) );
-					sprintf( pszFNameOut, "%s%s%s crc=0x%x metadatasz=%d", pszCurDir, pData, pszCurExtension, pHeader->m_nFileCRC, pHeader->m_nMetaDataSize );
-					CFilePartDescr const *pPart = &( pHeader->m_PartDescriptors[0] );
-					while( pPart->m_nFileNumber != PACKFILEINDEX_END )
+					// the fixed entry header must be inside the tree; the
+					// packed tree has no alignment guarantees, so every
+					// field is read with Q_memcpy (no reinterpret_cast UB)
+					if ( pAfterName + sizeof( uint32 ) + sizeof( uint16 ) > pTreeEnd )
 					{
-						sprintf( pszFNameOut + strlen( pszFNameOut )," fnumber=%d ofs=0x%x sz=%d",
-								 pPart->m_nFileNumber, pPart->m_nFileDataOffset, pPart->m_nFileDataSize );
-						pPart++;
+						bTreeCorrupt = true;
+						break;
+					}
+					uint32 nFileCRC;
+					uint16 nMetaDataSize;
+					Q_memcpy( &nFileCRC, pAfterName, sizeof( nFileCRC ) );
+					Q_memcpy( &nMetaDataSize, pAfterName + sizeof( uint32 ), sizeof( nMetaDataSize ) );
+					V_snprintf( pszFNameOut, sizeof( pszFNameOut ), "%s%s%s crc=0x%x metadatasz=%d", pszCurDir, pData, pszCurExtension, nFileCRC, nMetaDataSize );
+					// part descriptors until the PACKFILEINDEX_END terminator
+					char const *pPart = pAfterName + sizeof( uint32 ) + sizeof( uint16 );
+					while ( pPart + sizeof( CFilePartDescr ) <= pTreeEnd )
+					{
+						uint16 nFileNumber;
+						Q_memcpy( &nFileNumber, pPart, sizeof( nFileNumber ) );
+						if ( nFileNumber == PACKFILEINDEX_END )
+							break;
+						uint32 nFileDataOffset, nFileDataSize;
+						Q_memcpy( &nFileDataOffset, pPart + sizeof( uint16 ), sizeof( nFileDataOffset ) );
+						Q_memcpy( &nFileDataSize, pPart + sizeof( uint16 ) + sizeof( uint32 ), sizeof( nFileDataSize ) );
+						int nLen = V_strlen( pszFNameOut );
+						if ( (size_t)nLen >= sizeof( pszFNameOut ) )
+							break;
+						V_snprintf( pszFNameOut + nLen, sizeof( pszFNameOut ) - nLen," fnumber=%d ofs=0x%x sz=%d", nFileNumber, nFileDataOffset, nFileDataSize );
+						pPart += sizeof( CFilePartDescr );
 					}
 				}
 				else
@@ -1769,7 +1868,14 @@ int CPackedStore::GetFileList( const char *pWildCard, CUtlStringList &outFilenam
  					V_strncat( pszFNameOut, pData, sizeof( pszFNameOut ) );
  					V_strncat( pszFNameOut, pszCurExtension, sizeof( pszFNameOut ) );
 				}
-				SkipFile( pData );
+
+				char const *pNextEntry = NULL;
+				if ( !VpkSkipEntryBounded( pAfterName, pTreeEnd, &pNextEntry ) )
+				{
+					bTreeCorrupt = true;
+					break;
+				}
+				pData = pNextEntry;
 
 				bool matches = true;
 
@@ -1797,9 +1903,19 @@ int CPackedStore::GetFileList( const char *pWildCard, CUtlStringList &outFilenam
 					outFilenames.AddToTail( pFName );
 				}
 			}
+			if ( bTreeCorrupt )
+				break;
 			pData++;												// skip end marker
 		}
-		pData++;												// skip end marker
+		if ( bTreeCorrupt )
+			break;
+		if ( pData )
+			pData++;												// skip end marker
+	}
+
+	if ( bTreeCorrupt )
+	{
+		Warning( "Corrupt VPK directory tree in '%s' -- file listing truncated\n", m_pszFullPathName );
 	}
 
 	if ( bSortedOutput )
